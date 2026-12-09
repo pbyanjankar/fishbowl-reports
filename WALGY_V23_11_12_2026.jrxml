@@ -270,7 +270,7 @@ SELECT
                     WHEN 'DC' THEN CustomFieldByName(P.CUSTOMFIELDS,'LCD (DC)')
                     ELSE NULL
                 END,
-                '%m/%d/%Y'
+                '%Y-%m-%d'
             ) AS LCD_DATE
         FROM part P
         INNER JOIN tag T ON T.partid = P.id
@@ -310,7 +310,7 @@ SELECT
                  THEN LX.ID ELSE NULL END) AS LOC_AUDIT_COMPLETED
     FROM (
         SELECT L.ID, L.locationgroupid, L.typeid,
-               STR_TO_DATE(CustomFieldByName(L.CUSTOMFIELDS,'Last Audit Date'),'%m/%d/%Y') AS LAST_AUDIT_DATE
+               STR_TO_DATE(CustomFieldByName(L.CUSTOMFIELDS,'Last Audit Date'),'%Y-%m-%d') AS LAST_AUDIT_DATE
         FROM location L
         WHERE L.activeFlag = 1
           AND ($P{cbLocationGroup} = '%' OR L.locationgroupid = (SELECT ID FROM locationgroup WHERE NAME = $P{cbLocationGroup} LIMIT 1))
