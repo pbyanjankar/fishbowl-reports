@@ -455,7 +455,7 @@ ORDER BY R.DATE_SORT, R.LOCATION_GROUP_NAME]]>
 				<textElement textAlignment="Center">
 					<font fontName="Arial" size="9"/>
 				</textElement>
-				<textFieldExpression><![CDATA["Yesterday: " + new java.text.SimpleDateFormat("MM/dd/yyyy").format(new java.util.Date(System.currentTimeMillis()-86400000L)) + "   |   Packed = SO units on shipments first set to Packed status"]]></textFieldExpression>
+				<textFieldExpression><![CDATA["Yesterday: " + new java.text.SimpleDateFormat("MM/dd/yyyy").format(new java.util.Date(System.currentTimeMillis()-86400000L))   ]]></textFieldExpression>
 			</textField>
 		</band>
 	</title>
