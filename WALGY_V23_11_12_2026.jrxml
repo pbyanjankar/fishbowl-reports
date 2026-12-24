@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<jasperReport xmlns="http://jasperreports.sourceforge.net/jasperreports" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://jasperreports.sourceforge.net/jasperreports http://jasperreports.sourceforge.net/xsd/jasperreport.xsd" name="WALGY_V2026_11_Shipping_Proxy_ReadOnly" pageWidth="1010" pageHeight="595" orientation="Landscape" columnWidth="970" leftMargin="20" rightMargin="20" topMargin="20" bottomMargin="20" uuid="9fb2f3bc-56ef-412a-bc33-b2d24e9083e2">
+<jasperReport xmlns="http://jasperreports.sourceforge.net/jasperreports" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://jasperreports.sourceforge.net/jasperreports http://jasperreports.sourceforge.net/xsd/jasperreport.xsd" name="WALGY_V2026_11_Shipping_Proxy_ReadOnly" pageWidth="792" pageHeight="595" orientation="Landscape" columnWidth="752" leftMargin="20" rightMargin="20" topMargin="20" bottomMargin="20" uuid="9fb2f3bc-56ef-412a-bc33-b2d24e9083e2">
 	<property name="net.sf.jasperreports.default.font.name" value="Arial"/>
 	<property name="walgy.version" value="V22.0-DRAFT"/>
 	<property name="ireport.zoom" value="1.0"/>
-	<property name="ireport.x" value="276"/>
+	<property name="ireport.x" value="0"/>
 	<property name="ireport.y" value="0"/>
 	<parameter name="cbLocationGroup" class="java.lang.String" isForPrompting="false">
 		<property name="Group" value="Warehouse Filter"/>
@@ -43,6 +43,7 @@ FROM (
         CASE DT.DATE_SORT WHEN 1 THEN B.UNITS_MOVED_Y WHEN 2 THEN B.UNITS_MOVED_M WHEN 3 THEN ROUND(B.UNITS_MOVED_M / NULLIF(DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY)),0) * DAY(LAST_DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY))),0) END AS UNITS_MOVED,
         CASE DT.DATE_SORT WHEN 1 THEN B.UNITS_PICKED_Y WHEN 2 THEN B.UNITS_PICKED_M WHEN 3 THEN ROUND(B.UNITS_PICKED_M / NULLIF(DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY)),0) * DAY(LAST_DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY))),0) END AS UNITS_PICKED,
         CASE DT.DATE_SORT WHEN 1 THEN B.UNITS_PACKED_Y WHEN 2 THEN B.UNITS_PACKED_M WHEN 3 THEN ROUND(B.UNITS_PACKED_M / NULLIF(DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY)),0) * DAY(LAST_DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY))),0) END AS UNITS_PACKED,
+        CASE DT.DATE_SORT WHEN 1 THEN B.UNITS_AUTO_PACKED_Y WHEN 2 THEN B.UNITS_AUTO_PACKED_M WHEN 3 THEN ROUND(B.UNITS_AUTO_PACKED_M / NULLIF(DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY)),0) * DAY(LAST_DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY))),0) END AS UNITS_AUTO_PACKED,
         CASE DT.DATE_SORT WHEN 1 THEN B.SO_UNITS_SHIPPED_Y WHEN 2 THEN B.SO_UNITS_SHIPPED_M WHEN 3 THEN ROUND(B.SO_UNITS_SHIPPED_M / NULLIF(DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY)),0) * DAY(LAST_DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY))),0) END AS SO_UNITS_SHIPPED,
         CASE DT.DATE_SORT WHEN 1 THEN B.TO_UNITS_SHIPPED_Y WHEN 2 THEN B.TO_UNITS_SHIPPED_M WHEN 3 THEN ROUND(B.TO_UNITS_SHIPPED_M / NULLIF(DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY)),0) * DAY(LAST_DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY))),0) END AS TO_UNITS_SHIPPED,
         CASE DT.DATE_SORT WHEN 1 THEN B.UNITS_ASSEMBLED_Y WHEN 2 THEN B.UNITS_ASSEMBLED_M WHEN 3 THEN ROUND(B.UNITS_ASSEMBLED_M / NULLIF(DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY)),0) * DAY(LAST_DAY(DATE_SUB(CURDATE(),INTERVAL 1 DAY))),0) END AS UNITS_ASSEMBLED,
@@ -70,6 +71,8 @@ SELECT
     COALESCE(PICKED.UNITS_PICKED_M,0) AS UNITS_PICKED_M,
     COALESCE(SHIP_PROXY.UNITS_PACKED_Y,0) AS UNITS_PACKED_Y,
     COALESCE(SHIP_PROXY.UNITS_PACKED_M,0) AS UNITS_PACKED_M,
+    COALESCE(AUTO_PACK.UNITS_AUTO_PACKED_Y,0) AS UNITS_AUTO_PACKED_Y,
+    COALESCE(AUTO_PACK.UNITS_AUTO_PACKED_M,0) AS UNITS_AUTO_PACKED_M,
     COALESCE(INV.UNITS_VOIDED_Y,0) AS UNITS_VOIDED_Y,
     COALESCE(INV.UNITS_VOIDED_M,0) AS UNITS_VOIDED_M,
     COALESCE(INV.SO_UNITS_SHIPPED_Y,0) AS SO_UNITS_SHIPPED_Y,
@@ -180,36 +183,116 @@ LEFT JOIN (
       AND ($P{cbExcludeInactiveLG} = 'No' OR IL.locationGroupId NOT IN (SELECT id FROM locationgroup WHERE activeFlag = 0))
     GROUP BY IL.locationGroupId
 ) PICKED ON PICKED.LOCATION_GROUP_ID = LG.ID
-/* Packed (audit-based): SO shipments counted on the date they FIRST reached
-   status 20 (Packed), taken from ship_aud + revinfo. Quantity = shipitem.qtyShipped
-   as currently stored. No carton join, so no row multiplication. */
+
+/* Packed (audit-based):
+   status 10 (Entered), status 20 (Packed), status 30 (Shipped)
+   Count a shipment when it moves from Entered to Packed.
+   Leave out shipments where the same user's Ship followed within 60 seconds. That is the pattern of using Ship on its own.
+   Leave out shipments packed automatically by the Auto Pack setting.
+   Leave out Fishbowl's integration users, such as ShipStation and Shopify, so only people are counted.
+*/
 LEFT JOIN (
-    SELECT
-        S.locationGroupId AS LOCATION_GROUP_ID,
-        SUM(CASE WHEN RI.timestamp >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
-                 THEN SI.qtyShipped ELSE 0 END) AS UNITS_PACKED_Y,
-        SUM(SI.qtyShipped) AS UNITS_PACKED_M
-    FROM ship S
-    INNER JOIN shipitem SI ON SI.shipId = S.id
-    INNER JOIN ship_aud SA ON SA.id = S.id AND SA.statusId = 20
-    INNER JOIN revinfo RI ON RI.id = SA.rev
-    WHERE S.soId IS NOT NULL
-      AND SI.qtyShipped > 0
-      AND RI.timestamp >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 DAY), '%Y-%m-01')
-      AND RI.timestamp <  CURDATE()
-      /* First Packed revision only, so a re-packed shipment isn't counted twice */
-      AND NOT EXISTS (
-          SELECT 1 FROM ship_aud SA0
-          WHERE SA0.id = SA.id
-            AND SA0.statusId = 20
-            AND SA0.rev < SA.rev
-      )
-      AND ($P{cbLocationGroup} = '%' OR S.locationGroupId =
+
+SELECT
+    S.locationGroupId AS LOCATION_GROUP_ID,
+    SUM(CASE WHEN P.ts >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
+             THEN SI.qtyShipped ELSE 0 END) AS UNITS_PACKED_Y,
+    SUM(SI.qtyShipped) AS UNITS_PACKED_M
+FROM (
+    SELECT G.*, ROW_NUMBER() OVER (PARTITION BY G.shipId ORDER BY G.rev) AS packNo
+    FROM (
+        /* every status change on shipments that were Packed in the date range */
+        SELECT A.id AS shipId, A.REV AS rev, A.statusId, R.timestamp AS ts, R.modifiedUserId AS userId,
+               LAG(A.statusId)        OVER (PARTITION BY A.id ORDER BY A.REV) AS prevStatus,
+               LEAD(A.statusId)       OVER (PARTITION BY A.id ORDER BY A.REV) AS nextStatus,
+               LEAD(R.timestamp)      OVER (PARTITION BY A.id ORDER BY A.REV) AS nextTs,
+               LEAD(R.modifiedUserId) OVER (PARTITION BY A.id ORDER BY A.REV) AS nextUserId
+        FROM ship_aud A
+        INNER JOIN revinfo R ON R.id = A.REV
+        WHERE A.id IN (SELECT A2.id FROM ship_aud A2 INNER JOIN revinfo R2 ON R2.id = A2.REV
+                       WHERE A2.statusId = 20
+                         AND R2.timestamp >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 DAY), '%Y-%m-01')
+                        AND R2.timestamp <  CURDATE()
+		)
+    ) G
+    WHERE G.statusId = 20
+      AND G.prevStatus = 10                   /* Entered to Packed (leaves out Auto Pack) */
+      AND NOT (G.nextStatus = 30              /* leaves out Ship used on an unpacked order: */
+               AND G.nextUserId <=> G.userId  /* same user, shipped within 60 seconds */
+               AND TIMESTAMPDIFF(SECOND, G.ts, G.nextTs) < 60)
+) P
+INNER JOIN ship S           ON S.id = P.shipId
+INNER JOIN shipitem SI      ON SI.shipId = S.id
+INNER JOIN sysuser U        ON U.id = P.userId
+INNER JOIN locationgroup LG ON LG.id = S.locationGroupId
+WHERE P.packNo = 1
+  AND P.ts >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 DAY), '%Y-%m-01')
+  AND P.ts <  CURDATE()
+  AND S.soId IS NOT NULL
+  AND SI.qtyShipped > 0
+  /* people only: leaves out Fishbowl's integration users */
+  AND U.userName NOT IN ('Shopify','ShipStation','WooCommerce','Salesforce','BigCommerce','HubSpot','Magento',
+                         'Amazon','Walmart','Square','Commerce','Zoho','Zen Cart','eBay')
+
+  AND ($P{cbLocationGroup} = '%' OR S.locationGroupId =
            (SELECT ID FROM locationgroup WHERE NAME = $P{cbLocationGroup} LIMIT 1))
-      AND ($P{cbExcludeInactiveLG} = 'No' OR S.locationGroupId NOT IN
+  AND ($P{cbExcludeInactiveLG} = 'No' OR S.locationGroupId NOT IN
            (SELECT ID FROM locationgroup WHERE activeFlag = 0))
-    GROUP BY S.locationGroupId
+  GROUP BY S.locationGroupId
 ) SHIP_PROXY ON SHIP_PROXY.LOCATION_GROUP_ID = LG.ID
+
+
+/* Auto Pack */
+
+LEFT JOIN (
+
+SELECT
+    S.locationGroupId AS LOCATION_GROUP_ID,
+    SUM(CASE WHEN P.ts >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
+             THEN SI.qtyShipped ELSE 0 END) AS UNITS_AUTO_PACKED_Y,
+    SUM(SI.qtyShipped) AS UNITS_AUTO_PACKED_M
+FROM (
+    SELECT G.*, ROW_NUMBER() OVER (PARTITION BY G.shipId ORDER BY G.rev) AS packNo
+    FROM (
+        /* every status change on shipments that were Packed in the date range */
+        SELECT A.id AS shipId, A.REV AS rev, A.statusId, R.timestamp AS ts, R.modifiedUserId AS userId,
+               LAG(A.statusId)        OVER (PARTITION BY A.id ORDER BY A.REV) AS prevStatus,
+               LEAD(A.statusId)       OVER (PARTITION BY A.id ORDER BY A.REV) AS nextStatus,
+               LEAD(R.timestamp)      OVER (PARTITION BY A.id ORDER BY A.REV) AS nextTs,
+               LEAD(R.modifiedUserId) OVER (PARTITION BY A.id ORDER BY A.REV) AS nextUserId
+        FROM ship_aud A
+        INNER JOIN revinfo R ON R.id = A.REV
+        WHERE A.id IN (SELECT A2.id FROM ship_aud A2 INNER JOIN revinfo R2 ON R2.id = A2.REV
+                       WHERE A2.statusId = 20
+                         AND R2.timestamp >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 DAY), '%Y-%m-01')
+                         AND R2.timestamp <  CURDATE()
+		  )
+    ) G
+    WHERE G.statusId = 20
+      AND G.prevStatus = 10                   /* Entered to Packed (leaves out Auto Pack) */
+      AND (G.nextStatus = 30                  /* leaves out Ship used on an unpacked order: */
+               AND G.nextUserId <=> G.userId  /* same user, shipped within 60 seconds */
+               AND TIMESTAMPDIFF(SECOND, G.ts, G.nextTs) < 60)
+) P
+INNER JOIN ship S           ON S.id = P.shipId
+INNER JOIN shipitem SI      ON SI.shipId = S.id
+INNER JOIN sysuser U        ON U.id = P.userId
+INNER JOIN locationgroup LG ON LG.id = S.locationGroupId
+WHERE P.packNo = 1
+  AND P.ts >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 DAY), '%Y-%m-01')
+  AND P.ts <  CURDATE()
+  AND S.soId IS NOT NULL
+  AND SI.qtyShipped > 0
+  /* people only: leaves out Fishbowl's integration users */
+  AND U.userName NOT IN ('Shopify','ShipStation','WooCommerce','Salesforce','BigCommerce','HubSpot','Magento',
+                         'Amazon','Walmart','Square','Commerce','Zoho','Zen Cart','eBay')
+
+  AND ($P{cbLocationGroup} = '%' OR S.locationGroupId =
+           (SELECT ID FROM locationgroup WHERE NAME = $P{cbLocationGroup} LIMIT 1))
+  AND ($P{cbExcludeInactiveLG} = 'No' OR S.locationGroupId NOT IN
+           (SELECT ID FROM locationgroup WHERE activeFlag = 0))
+  GROUP BY S.locationGroupId
+) AUTO_PACK ON AUTO_PACK.LOCATION_GROUP_ID = LG.ID
 
 LEFT JOIN (
 SELECT
@@ -332,7 +415,7 @@ WHERE ($P{cbLocationGroup} = '%' OR LG.NAME = $P{cbLocationGroup})
         UNION ALL SELECT 'Projected', 3
     ) DT
 ) R
-ORDER BY R.LOCATION_GROUP_NAME, R.DATE_SORT]]>
+ORDER BY R.DATE_SORT, R.LOCATION_GROUP_NAME]]>
 	</queryString>
 	<field name="LOCATION_GROUP_NAME" class="java.lang.String"/>
 	<field name="DATE_TYPE" class="java.lang.String"/>
@@ -343,6 +426,7 @@ ORDER BY R.LOCATION_GROUP_NAME, R.DATE_SORT]]>
 	<field name="UNITS_MOVED" class="java.math.BigDecimal"/>
 	<field name="UNITS_PICKED" class="java.math.BigDecimal"/>
 	<field name="UNITS_PACKED" class="java.math.BigDecimal"/>
+	<field name="UNITS_AUTO_PACKED" class="java.math.BigDecimal"/>
 	<field name="SO_UNITS_SHIPPED" class="java.math.BigDecimal"/>
 	<field name="TO_UNITS_SHIPPED" class="java.math.BigDecimal"/>
 	<field name="UNITS_ASSEMBLED" class="java.math.BigDecimal"/>
@@ -360,14 +444,14 @@ ORDER BY R.LOCATION_GROUP_NAME, R.DATE_SORT]]>
 	<title>
 		<band height="58">
 			<staticText>
-				<reportElement x="0" y="0" width="970" height="26" uuid="0c734568-b890-49d1-8682-3a47fde60fcf"/>
+				<reportElement x="0" y="0" width="752" height="26" uuid="0c734568-b890-49d1-8682-3a47fde60fcf"/>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="16" isBold="true"/>
 				</textElement>
 				<text><![CDATA[Warehouse Activity by Location Group (WALGY V2026.11)]]></text>
 			</staticText>
 			<textField>
-				<reportElement x="0" y="30" width="970" height="18" uuid="4a36ba82-2fe7-4158-b3a7-c7d4cde054b2"/>
+				<reportElement x="0" y="30" width="752" height="18" uuid="4a36ba82-2fe7-4158-b3a7-c7d4cde054b2"/>
 				<textElement textAlignment="Center">
 					<font fontName="Arial" size="9"/>
 				</textElement>
@@ -378,153 +462,165 @@ ORDER BY R.LOCATION_GROUP_NAME, R.DATE_SORT]]>
 	<columnHeader>
 		<band height="42">
 			<staticText>
-				<reportElement mode="Opaque" x="0" y="0" width="120" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="c63ef3fc-6861-417f-bf9c-6cff501a7a63"/>
-				<box>
+				<reportElement mode="Opaque" x="50" y="0" width="50" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="c63ef3fc-6861-417f-bf9c-6cff501a7a63"/>
+				<box leftPadding="3" rightPadding="3">
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
-				<textElement textAlignment="Center" verticalAlignment="Middle">
+				<textElement textAlignment="Left" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Location Group]]></text>
+				<text><![CDATA[LG]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="120" y="0" width="80" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="2b2fb1af-791b-41fa-a5a2-98305d53d8cb"/>
-				<box>
+				<reportElement mode="Opaque" x="0" y="0" width="50" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="2b2fb1af-791b-41fa-a5a2-98305d53d8cb"/>
+				<box leftPadding="3" rightPadding="3">
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
-				<textElement textAlignment="Center" verticalAlignment="Middle">
+				<textElement textAlignment="Left" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Date Type]]></text>
+				<text><![CDATA[Date]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="200" y="0" width="78" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="4a0e2fa2-7af8-4849-818b-5bd5a2d794be"/>
+				<reportElement mode="Opaque" x="100" y="0" width="55" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="4a0e2fa2-7af8-4849-818b-5bd5a2d794be"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Total Units Received]]></text>
+				<text><![CDATA[Received]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="278" y="0" width="68" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="3c99072b-88d7-4789-ae3f-2ffbe18c6d04"/>
+				<reportElement mode="Opaque" x="155" y="0" width="55" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="3c99072b-88d7-4789-ae3f-2ffbe18c6d04"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Units Stocked]]></text>
+				<text><![CDATA[Stocked]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="346" y="0" width="68" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="c3eb45f5-8808-40cd-8d14-0a6b6cdb9168"/>
+				<reportElement mode="Opaque" x="430" y="0" width="55" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="c3eb45f5-8808-40cd-8d14-0a6b6cdb9168"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Units Moved]]></text>
+				<text><![CDATA[ Moved]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="414" y="0" width="68" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="848403f7-ec1e-4915-8154-d4921bf7bfcf"/>
+				<reportElement mode="Opaque" x="210" y="0" width="55" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="848403f7-ec1e-4915-8154-d4921bf7bfcf"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Units Picked]]></text>
+				<text><![CDATA[Picked]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="482" y="0" width="68" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="8f25f88c-7d65-47fe-a009-48c597d22a7a"/>
+				<reportElement mode="Opaque" x="320" y="0" width="55" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="8f25f88c-7d65-47fe-a009-48c597d22a7a"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Units Packed]]></text>
+				<text><![CDATA[Packed]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="550" y="0" width="78" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="69f3e288-0c41-42a7-a588-13a78685926c"/>
+				<reportElement mode="Opaque" x="375" y="0" width="55" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="69f3e288-0c41-42a7-a588-13a78685926c"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Total  Units Shipped]]></text>
+				<text><![CDATA[Shipped]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="628" y="0" width="68" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="a0468976-9758-4f9a-a2bb-873577585bc1"/>
+				<reportElement mode="Opaque" x="265" y="0" width="55" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="a0468976-9758-4f9a-a2bb-873577585bc1"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Units Assembled]]></text>
+				<text><![CDATA[ Assembled]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="696" y="0" width="68" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="c097d454-8f31-440f-9f08-c78421f43ab9"/>
+				<reportElement mode="Opaque" x="485" y="0" width="73" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="c097d454-8f31-440f-9f08-c78421f43ab9"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Total (Incl. Proxy)]]></text>
+				<text><![CDATA[Total]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="764" y="0" width="68" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="5d3b56c3-698d-4e61-aa91-82a89110f7b6"/>
+				<reportElement mode="Opaque" x="610" y="0" width="45" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="5d3b56c3-698d-4e61-aa91-82a89110f7b6"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[LCD %]]></text>
+				<text><![CDATA[Part LCD %]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="832" y="0" width="68" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="5af9000c-2d9a-46e7-8a8e-1eaec1360ef7"/>
+				<reportElement mode="Opaque" x="655" y="0" width="43" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="5af9000c-2d9a-46e7-8a8e-1eaec1360ef7"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[LOC %]]></text>
+				<text><![CDATA[Loc LCD %]]></text>
 			</staticText>
 			<staticText>
-				<reportElement mode="Opaque" x="900" y="0" width="70" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="5cf41599-a17e-4cea-b9ee-478d2318d19a"/>
+				<reportElement mode="Opaque" x="698" y="0" width="54" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="5cf41599-a17e-4cea-b9ee-478d2318d19a"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#808080"/>
 				</box>
 				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7" isBold="true"/>
 				</textElement>
-				<text><![CDATA[Total Qty of Adjustments]]></text>
+				<text><![CDATA[Adjustments]]></text>
+			</staticText>
+			<staticText>
+				<reportElement mode="Opaque" x="558" y="0" width="52" height="42" forecolor="#FFFFFF" backcolor="#000000" uuid="29953e46-d2ab-48d8-9f26-3a3fc320c0c2"/>
+				<box>
+					<pen lineWidth="0.5" lineColor="#808080"/>
+				</box>
+				<textElement textAlignment="Center" verticalAlignment="Middle">
+					<font fontName="Arial" size="7" isBold="true"/>
+				</textElement>
+				<text><![CDATA[Auto Packed]]></text>
 			</staticText>
 		</band>
 	</columnHeader>
 	<detail>
 		<band height="22">
 			<textField>
-				<reportElement x="0" y="0" width="120" height="22" uuid="002e6908-3a0c-466d-8b9e-9d1c1031031f"/>
-				<box>
+				<reportElement x="50" y="0" width="50" height="22" uuid="002e6908-3a0c-466d-8b9e-9d1c1031031f"/>
+				<box leftPadding="3" rightPadding="3">
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
 				<textElement verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
-				<textFieldExpression><![CDATA[$F{DATE_TYPE}.equals("Yesterday") ? $F{LOCATION_GROUP_NAME} : ""]]></textFieldExpression>
+				<textFieldExpression><![CDATA[$F{LOCATION_GROUP_NAME}]]></textFieldExpression>
 			</textField>
 			<textField>
-				<reportElement x="120" y="0" width="80" height="22" uuid="aae63ec3-fab2-4159-9931-589b0be7c54f"/>
-				<box>
+				<reportElement isPrintRepeatedValues="false" x="0" y="0" width="50" height="22" uuid="aae63ec3-fab2-4159-9931-589b0be7c54f"/>
+				<box leftPadding="3" rightPadding="3">
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
+					<leftPen lineWidth="0.0"/>
+					<bottomPen lineWidth="0.0"/>
 				</box>
 				<textElement verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
@@ -532,114 +628,124 @@ ORDER BY R.LOCATION_GROUP_NAME, R.DATE_SORT]]>
 				<textFieldExpression><![CDATA[$F{DATE_TYPE}]]></textFieldExpression>
 			</textField>
 			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
-				<reportElement x="200" y="0" width="78" height="22" uuid="db9b0987-6f97-4378-961e-cff8b1fa4f7c"/>
+				<reportElement x="100" y="0" width="55" height="22" uuid="db9b0987-6f97-4378-961e-cff8b1fa4f7c"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{PO_UNITS_RECEIVED}.add($F{TO_UNITS_RECEIVED})]]></textFieldExpression>
 			</textField>
 			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
-				<reportElement x="278" y="0" width="68" height="22" uuid="30d7eadc-efd6-49c7-8ca2-d76b67245d85"/>
+				<reportElement x="155" y="0" width="55" height="22" uuid="30d7eadc-efd6-49c7-8ca2-d76b67245d85"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{UNITS_STOCKED}]]></textFieldExpression>
 			</textField>
 			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
-				<reportElement x="346" y="0" width="68" height="22" uuid="4ffa5bd3-261f-4c6e-a9b3-8ce9234757e4"/>
+				<reportElement x="430" y="0" width="55" height="22" uuid="4ffa5bd3-261f-4c6e-a9b3-8ce9234757e4"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{UNITS_MOVED}]]></textFieldExpression>
 			</textField>
 			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
-				<reportElement x="414" y="0" width="68" height="22" uuid="b9dd23a7-82be-470b-9871-7ce83e366a6b"/>
+				<reportElement x="210" y="0" width="55" height="22" uuid="b9dd23a7-82be-470b-9871-7ce83e366a6b"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{UNITS_PICKED}]]></textFieldExpression>
 			</textField>
 			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
-				<reportElement mode="Opaque" x="482" y="0" width="68" height="22" backcolor="#F1F5F9" uuid="eebd5511-6f1b-4039-a6a5-04bec9478939"/>
+				<reportElement mode="Opaque" x="320" y="0" width="55" height="22" backcolor="#F1F5F9" uuid="eebd5511-6f1b-4039-a6a5-04bec9478939"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{UNITS_PACKED}]]></textFieldExpression>
 			</textField>
 			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
-				<reportElement x="550" y="0" width="78" height="22" uuid="1ea46db2-d76a-4fb2-998f-2bced4b1af68"/>
+				<reportElement x="375" y="0" width="55" height="22" uuid="1ea46db2-d76a-4fb2-998f-2bced4b1af68"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{SO_UNITS_SHIPPED}.add($F{TO_UNITS_SHIPPED})]]></textFieldExpression>
 			</textField>
 			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
-				<reportElement x="628" y="0" width="68" height="22" uuid="0bf0fd1e-458b-42fc-96b5-e2bbf60db078"/>
+				<reportElement x="265" y="0" width="55" height="22" uuid="0bf0fd1e-458b-42fc-96b5-e2bbf60db078"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{UNITS_ASSEMBLED}]]></textFieldExpression>
 			</textField>
 			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
-				<reportElement x="696" y="0" width="68" height="22" uuid="f315edaf-b9ff-4f91-bbd9-24058c28fb35"/>
+				<reportElement x="485" y="0" width="73" height="22" uuid="f315edaf-b9ff-4f91-bbd9-24058c28fb35"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{TOTAL_UNITS_HANDLED}]]></textFieldExpression>
 			</textField>
 			<textField pattern="0.0%" isBlankWhenNull="true">
-				<reportElement x="764" y="0" width="68" height="22" uuid="8652d226-c6e4-40c7-87ba-c46cd60183e5"/>
+				<reportElement x="610" y="0" width="45" height="22" uuid="8652d226-c6e4-40c7-87ba-c46cd60183e5"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{LCD_PCT}]]></textFieldExpression>
 			</textField>
 			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
-				<reportElement x="900" y="0" width="70" height="22" uuid="4065aadc-6bed-4320-a469-ae525a6870a3"/>
+				<reportElement x="698" y="0" width="54" height="22" uuid="4065aadc-6bed-4320-a469-ae525a6870a3"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{TOTAL_ADJ_QTY}]]></textFieldExpression>
 			</textField>
 			<textField pattern="0.0%" isBlankWhenNull="true">
-				<reportElement x="832" y="0" width="68" height="22" uuid="591e2a83-5207-46ad-9f3e-721828ddedf8"/>
+				<reportElement x="655" y="0" width="43" height="22" uuid="591e2a83-5207-46ad-9f3e-721828ddedf8"/>
 				<box>
 					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
 				</box>
-				<textElement textAlignment="Right" verticalAlignment="Middle">
+				<textElement textAlignment="Center" verticalAlignment="Middle">
 					<font fontName="Arial" size="7"/>
 				</textElement>
 				<textFieldExpression><![CDATA[$F{LOC_PCT}]]></textFieldExpression>
+			</textField>
+			<textField pattern="#,##0;-#,##0" isBlankWhenNull="true">
+				<reportElement mode="Opaque" x="558" y="0" width="52" height="22" backcolor="#FFFFFF" uuid="6aeb6ac6-edc1-4678-83d4-c69e676e9fd2"/>
+				<box>
+					<pen lineWidth="0.5" lineColor="#BFBFBF"/>
+				</box>
+				<textElement textAlignment="Center" verticalAlignment="Middle">
+					<font fontName="Arial" size="7"/>
+				</textElement>
+				<textFieldExpression><![CDATA[$F{UNITS_AUTO_PACKED}]]></textFieldExpression>
 			</textField>
 		</band>
 	</detail>
