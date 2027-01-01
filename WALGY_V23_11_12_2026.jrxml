@@ -283,10 +283,6 @@ WHERE P.packNo = 1
   AND P.ts <  CURDATE()
   AND S.soId IS NOT NULL
   AND SI.qtyShipped > 0
-  /* people only: leaves out Fishbowl's integration users */
-  AND U.userName NOT IN ('Shopify','ShipStation','WooCommerce','Salesforce','BigCommerce','HubSpot','Magento',
-                         'Amazon','Walmart','Square','Commerce','Zoho','Zen Cart','eBay')
-
   AND ($P{cbLocationGroup} = '%' OR S.locationGroupId =
            (SELECT ID FROM locationgroup WHERE NAME = $P{cbLocationGroup} LIMIT 1))
   AND ($P{cbExcludeInactiveLG} = 'No' OR S.locationGroupId NOT IN
